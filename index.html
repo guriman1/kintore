@@ -126,4 +126,364 @@
         </div>
         <div class="flex items-center gap-1">
           <input type="date" id="dateFilter" class="border rounded-lg px-2 py-1 text-xs bg-white text-gray-700">
-          <button id="clearDateBtn" class="hidden text-xs bg-gray-2
+          <button id="clearDateBtn" class="hidden text-xs bg-gray-200 hover:bg-gray-300 text-gray-700 px-2 py-1 rounded-lg font-bold">全日程</button>
+        </div>
+      </div>
+      <div id="timeline" class="space-y-4">
+        <p class="text-center text-sm text-gray-500 py-4">読み込み中...</p>
+      </div>
+    </section>
+  </main>
+
+  <script type="module">
+    import { initializeApp } from "https://www.gstatic.com/firebasejs/10.12.0/firebase-app.js";
+    import { getFirestore, collection, addDoc, onSnapshot, query, orderBy, doc, updateDoc, deleteDoc, increment, serverTimestamp } from "https://www.gstatic.com/firebasejs/10.12.0/firebase-firestore.js";
+
+    function showError(msg) {
+      document.getElementById("errorBox").classList.remove("hidden");
+      document.getElementById("errorText").textContent = msg;
+    }
+
+    const firebaseConfig = {
+      apiKey: "AIzaSyAz7U7imk_yyr3HpGu1QMTV0xWZb3794_c",
+      authDomain: "kintore-f0931.firebaseapp.com",
+      projectId: "kintore-f0931",
+      storageBucket: "kintore-f0931.firebasestorage.app",
+      messagingSenderId: "400802278687",
+      appId: "1:400802278687:web:0000000000000000000000"
+    };
+
+    const app = initializeApp(firebaseConfig);
+    const db = getFirestore(app);
+    const workoutsRef = collection(db, "workouts");
+
+    let allWorkouts = [];
+    let selectedMember = "ALL";
+    let selectedDate = ""; // "" なら全日程、"YYYY-MM-DD" なら特定の日付
+    let rankMode = "count";
+
+    const savedName = localStorage.getItem("kintore_username");
+    const savedGrade = localStorage.getItem("kintore_grade");
+    const savedPosition = localStorage.getItem("kintore_position");
+    if (savedName) document.getElementById("userName").value = savedName;
+    if (savedGrade) document.getElementById("grade").value = savedGrade;
+    if (savedPosition) document.getElementById("position").value = savedPosition;
+
+    // 日付フィルターの操作
+    const dateFilterInput = document.getElementById("dateFilter");
+    const clearDateBtn = document.getElementById("clearDateBtn");
+
+    dateFilterInput.addEventListener("change", (e) => {
+      selectedDate = e.target.value;
+      clearDateBtn.classList.toggle("hidden", !selectedDate);
+      renderApp();
+    });
+
+    clearDateBtn.addEventListener("click", () => {
+      selectedDate = "";
+      dateFilterInput.value = "";
+      clearDateBtn.classList.add("hidden");
+      renderApp();
+    });
+
+    // ランキングタブ切り替え
+    document.getElementById("rankTabCount").addEventListener("click", () => {
+      rankMode = "count";
+      document.getElementById("rankTabCount").className = "px-2.5 py-1 rounded-md bg-blue-800 text-white transition";
+      document.getElementById("rankTabVolume").className = "px-2.5 py-1 rounded-md text-gray-600 hover:text-gray-900 transition";
+      renderApp();
+    });
+    document.getElementById("rankTabVolume").addEventListener("click", () => {
+      rankMode = "volume";
+      document.getElementById("rankTabVolume").className = "px-2.5 py-1 rounded-md bg-blue-800 text-white transition";
+      document.getElementById("rankTabCount").className = "px-2.5 py-1 rounded-md text-gray-600 hover:text-gray-900 transition";
+      renderApp();
+    });
+
+    // 投稿処理
+    document.getElementById("workoutForm").addEventListener("submit", async (e) => {
+      e.preventDefault();
+      const btn = document.getElementById("submitBtn");
+      btn.disabled = true;
+      btn.textContent = "保存中...";
+
+      try {
+        const name = document.getElementById("userName").value.trim().replace(/\s+/g, " ");
+        const grade = document.getElementById("grade").value;
+        const position = document.getElementById("position").value;
+
+        localStorage.setItem("kintore_username", name);
+        localStorage.setItem("kintore_grade", grade);
+        localStorage.setItem("kintore_position", position);
+
+        const data = {
+          name: name,
+          grade: grade,
+          position: position,
+          part: document.getElementById("part").value,
+          menu: document.getElementById("menu").value.trim(),
+          weight: document.getElementById("weight").value || "自重",
+          reps: document.getElementById("reps").value,
+          sets: document.getElementById("sets").value,
+          memo: document.getElementById("memo").value.trim(),
+          likes: 0,
+          createdAt: serverTimestamp()
+        };
+
+        await addDoc(workoutsRef, data);
+        document.getElementById("menu").value = "";
+        document.getElementById("memo").value = "";
+      } catch (err) {
+        showError("保存エラー: " + err.message);
+      } finally {
+        btn.disabled = false;
+        btn.textContent = "フォルダに保存して共有！";
+      }
+    });
+
+    // 日付文字列の生成ヘルパー
+    function getDateInfo(createdAt) {
+      const d = createdAt ? new Date(createdAt.toDate()) : new Date();
+      const yyyy = d.getFullYear();
+      const mm = String(d.getMonth() + 1).padStart(2, "0");
+      const dd = String(d.getDate()).padStart(2, "0");
+      const isoKey = `${yyyy}-${mm}-${dd}`; // フィルター比較用 (例: "2026-12-09")
+
+      const weekdays = ["日", "月", "火", "水", "木", "金", "土"];
+      const dayLabel = `${yyyy}年${d.getMonth() + 1}月${d.getDate()}日 (${weekdays[d.getDay()]})`;
+      const timeLabel = `${String(d.getHours()).padStart(2, "0")}:${String(d.getMinutes()).padStart(2, "0")}`;
+
+      return { isoKey, dayLabel, timeLabel };
+    }
+
+    function renderApp() {
+      const rankingList = document.getElementById("rankingList");
+      const folderList = document.getElementById("folderList");
+      const timeline = document.getElementById("timeline");
+      const timelineTitle = document.getElementById("timelineTitle");
+      const postCount = document.getElementById("postCount");
+
+      // 部員統計
+      const memberStats = {};
+      allWorkouts.forEach(item => {
+        if (!memberStats[item.name]) {
+          memberStats[item.name] = {
+            name: item.name,
+            grade: item.grade || "",
+            position: item.position || "",
+            count: 0,
+            volume: 0
+          };
+        }
+        if (!memberStats[item.name].grade && item.grade) memberStats[item.name].grade = item.grade;
+        if (!memberStats[item.name].position && item.position) memberStats[item.name].position = item.position;
+
+        memberStats[item.name].count += 1;
+        const w = parseFloat(item.weight);
+        const r = parseFloat(item.reps) || 0;
+        const s = parseFloat(item.sets) || 0;
+        if (!isNaN(w)) {
+          memberStats[item.name].volume += w * r * s;
+        }
+      });
+
+      const members = Object.keys(memberStats).sort();
+
+      // 1. ランキング描画
+      rankingList.innerHTML = "";
+      const rankedMembers = Object.values(memberStats).sort((a, b) => {
+        return rankMode === "count" ? b.count - a.count : b.volume - a.volume;
+      });
+
+      if (rankedMembers.length === 0) {
+        rankingList.innerHTML = '<p class="text-xs text-gray-400">まだデータがありません</p>';
+      } else {
+        rankedMembers.slice(0, 5).forEach((m, index) => {
+          const medals = ["🥇", "🥈", "🥉"];
+          const rankBadge = medals[index] || `${index + 1}位`;
+          const tag = [m.grade, m.position].filter(Boolean).join(" / ");
+          const scoreText = rankMode === "count"
+            ? `${m.count} 種目`
+            : `${Math.round(m.volume).toLocaleString()} kg`;
+
+          const row = document.createElement("div");
+          row.className = "flex justify-between items-center p-2 rounded-lg bg-gray-50 hover:bg-blue-50 cursor-pointer transition";
+          row.innerHTML = `
+            <div class="flex items-center gap-2">
+              <span class="font-bold w-6 text-center">${rankBadge}</span>
+              <div>
+                <span class="font-bold text-gray-800">${m.name}</span>
+                ${tag ? `<span class="ml-1 text-[11px] bg-blue-100 text-blue-900 px-1.5 py-0.5 rounded font-bold">${tag}</span>` : ""}
+              </div>
+            </div>
+            <span class="font-bold text-blue-800 text-xs">${scoreText}</span>
+          `;
+          row.addEventListener("click", () => {
+            selectedMember = m.name;
+            renderApp();
+          });
+          rankingList.appendChild(row);
+        });
+      }
+
+      if (selectedMember !== "ALL" && !memberStats[selectedMember]) {
+        selectedMember = "ALL";
+      }
+
+      // 2. フォルダ一覧描画
+      folderList.innerHTML = "";
+      const allBtn = document.createElement("button");
+      allBtn.className = selectedMember === "ALL"
+        ? "px-3 py-1.5 rounded-lg text-xs font-bold bg-blue-800 text-white shadow-sm transition"
+        : "px-3 py-1.5 rounded-lg text-xs font-bold bg-gray-100 text-gray-700 hover:bg-gray-200 transition";
+      allBtn.textContent = `👥 全員 (${allWorkouts.length})`;
+      allBtn.addEventListener("click", () => {
+        selectedMember = "ALL";
+        renderApp();
+      });
+      folderList.appendChild(allBtn);
+
+      members.forEach(member => {
+        const stat = memberStats[member];
+        const tag = [stat.grade, stat.position].filter(Boolean).join("/");
+        const btn = document.createElement("button");
+        const isSelected = selectedMember === member;
+        btn.className = isSelected
+          ? "px-3 py-1.5 rounded-lg text-xs font-bold bg-blue-800 text-white shadow-sm transition flex items-center gap-1"
+          : "px-3 py-1.5 rounded-lg text-xs font-bold bg-amber-50 text-amber-900 border border-amber-200 hover:bg-amber-100 transition flex items-center gap-1";
+        btn.innerHTML = `📁 ${member}${tag ? ` <span class="text-[10px] opacity-80">[${tag}]</span>` : ""} <span class="opacity-75">(${stat.count})</span>`;
+        btn.addEventListener("click", () => {
+          selectedMember = member;
+          renderApp();
+        });
+        folderList.appendChild(btn);
+      });
+
+      // 3. 絞り込み（部員 ＋ 日付）
+      const filtered = allWorkouts.filter(item => {
+        const matchMember = selectedMember === "ALL" || item.name === selectedMember;
+        const { isoKey } = getDateInfo(item.createdAt);
+        const matchDate = !selectedDate || isoKey === selectedDate;
+        return matchMember && matchDate;
+      });
+
+      timelineTitle.textContent = selectedMember === "ALL"
+        ? "📋 全員のトレーニング記録"
+        : `📂 ${selectedMember} の筋トレフォルダ`;
+      postCount.textContent = selectedDate
+        ? `${selectedDate} の記録：${filtered.length}件`
+        : `全期間：${filtered.length}件`;
+
+      timeline.innerHTML = "";
+      if (filtered.length === 0) {
+        timeline.innerHTML = '<p class="text-center text-sm text-gray-500 py-4 bg-white rounded-xl shadow">該当するトレーニング記録がありません。</p>';
+        return;
+      }
+
+      // 4. 日付ごとにグループ化して描画
+      const myName = (localStorage.getItem("kintore_username") || "").trim().replace(/\s+/g, " ");
+      const groupedByDate = {};
+      const dateOrder = [];
+
+      filtered.forEach(item => {
+        const { isoKey, dayLabel, timeLabel } = getDateInfo(item.createdAt);
+        if (!groupedByDate[isoKey]) {
+          groupedByDate[isoKey] = { dayLabel, items: [] };
+          dateOrder.push(isoKey);
+        }
+        groupedByDate[isoKey].items.push({ ...item, timeLabel });
+      });
+
+      dateOrder.forEach(isoKey => {
+        const group = groupedByDate[isoKey];
+
+        // 日付グループコンテナ
+        const daySection = document.createElement("div");
+        daySection.className = "space-y-2.5";
+
+        // 日付見出しバー（タップでその日だけに絞り込みも可能）
+        const dateHeader = document.createElement("div");
+        dateHeader.className = "flex justify-between items-center bg-blue-100/80 text-blue-950 px-3 py-1.5 rounded-lg text-xs font-bold border border-blue-200";
+        dateHeader.innerHTML = `
+          <span>📅 ${group.dayLabel}</span>
+          <span class="bg-white text-blue-800 px-2 py-0.5 rounded-full text-[11px]">${group.items.length}件</span>
+        `;
+        daySection.appendChild(dateHeader);
+
+        // その日の投稿カード一覧
+        group.items.forEach(item => {
+          const weightText = item.weight === "自重" ? "自重" : `${item.weight}kg`;
+          const tag = [item.grade, item.position].filter(Boolean).join(" / ");
+
+          const card = document.createElement("div");
+          card.className = "bg-white p-4 rounded-xl shadow space-y-2 border-l-4 border-blue-800";
+          card.innerHTML = `
+            <div class="flex justify-between items-start gap-2">
+              <div class="flex flex-wrap items-center gap-1.5">
+                <button class="member-link font-bold text-blue-900 hover:underline text-left">${item.name}</button>
+                ${tag ? `<span class="text-[11px] bg-gray-100 text-gray-700 border border-gray-300 px-1.5 py-0.5 rounded font-bold">${tag}</span>` : ""}
+                <span class="text-xs bg-blue-100 text-blue-900 px-2 py-0.5 rounded-full font-bold">${item.part}</span>
+              </div>
+              <span class="text-xs text-gray-400 shrink-0">${item.timeLabel}</span>
+            </div>
+            <div class="font-bold text-gray-900 text-base">
+              ${item.menu}：<span class="text-blue-800">${weightText} × ${item.reps}回 × ${item.sets}セット</span>
+            </div>
+            ${item.memo ? `<p class="text-sm text-gray-600 bg-gray-50 p-2 rounded">💬 ${item.memo}</p>` : ""}
+            <div class="flex justify-between items-center pt-1">
+              <button class="like-btn text-xs bg-orange-50 hover:bg-orange-100 text-orange-600 border border-orange-200 px-3 py-1 rounded-full font-bold transition">
+                🔥 ナイス！ (${item.likes || 0})
+              </button>
+              <div class="flex items-center gap-3">
+                <button class="copy-btn text-xs text-gray-500 hover:text-gray-800 underline">
+                  LINE用にコピー
+                </button>
+                ${item.name === myName ? `<button class="delete-btn text-xs text-red-400 hover:text-red-600">削除</button>` : ""}
+              </div>
+            </div>
+          `;
+
+          card.querySelector(".member-link").addEventListener("click", () => {
+            selectedMember = item.name;
+            renderApp();
+          });
+
+          card.querySelector(".like-btn").addEventListener("click", async () => {
+            await updateDoc(doc(db, "workouts", item.id), { likes: increment(1) });
+          });
+
+          card.querySelector(".copy-btn").addEventListener("click", () => {
+            const text = `【筋トレ報告】${item.name}${tag ? `（${tag}）` : ""}\n日付：${group.dayLabel}\n部位：${item.part}\n種目：${item.menu}（${weightText} × ${item.reps}回 × ${item.sets}セット）${item.memo ? `\nメモ：${item.memo}` : ""}`;
+            navigator.clipboard.writeText(text);
+            alert("LINE貼り付け用テキストをコピーしました！");
+          });
+
+          const delBtn = card.querySelector(".delete-btn");
+          if (delBtn) {
+            delBtn.addEventListener("click", async () => {
+              if (confirm("この記録を削除しますか？")) {
+                await deleteDoc(doc(db, "workouts", item.id));
+              }
+            });
+          }
+
+          daySection.appendChild(card);
+        });
+
+        timeline.appendChild(daySection);
+      });
+    }
+
+    const q = query(workoutsRef, orderBy("createdAt", "desc"));
+    onSnapshot(q, (snapshot) => {
+      allWorkouts = snapshot.docs.map(docSnap => ({
+        id: docSnap.id,
+        ...docSnap.data()
+      }));
+      renderApp();
+    }, (err) => {
+      showError("読み込みエラー: " + err.message);
+    });
+  </script>
+</body>
+</html>
